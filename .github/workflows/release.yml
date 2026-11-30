@@ -3,22 +3,14 @@ name: Release 3X-UI
 on:
   workflow_dispatch:
   # Only main (dev channel) and version tags ship binaries; build any other
-  # branch on demand via workflow_dispatch.
+  # branch on demand via workflow_dispatch. Do not add `paths:` here: GitHub
+  # evaluates push path filters on tag pushes too, which skips release.yml when
+  # the tagged merge commit's first-parent diff touches only docs or workflows.
   push:
     branches:
       - main
     tags:
       - "v*.*.*"
-    paths:
-      - "**.go"
-      - "go.mod"
-      - "go.sum"
-      - "**.sh"
-      - "frontend/**"
-      - "x-ui.service.debian"
-      - "x-ui.service.arch"
-      - "x-ui.service.rhel"
-      - ".github/workflows/release.yml"
 
 jobs:
   build:
@@ -394,15 +386,17 @@ jobs:
           git tag -f dev-latest "${COMMIT}"
           retry git push -f origin refs/tags/dev-latest
 
-          # The release exists on every run but the first; edit-first avoids an
-          # existence probe that can 503 and mis-route into create (422).
-          if ! retry gh release edit dev-latest --prerelease --latest=false \
-              --title "Dev build ${short}" --notes "${notes}"; then
-            retry gh release create dev-latest --prerelease --latest=false \
+          # A fresh repo has no dev-latest release yet, so probe existence first
+          # instead of retrying 5 failed edits before creating it.
+          if gh release view dev-latest --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            retry gh release edit dev-latest --repo "${GITHUB_REPOSITORY}" --prerelease --latest=false \
+              --title "Dev build ${short}" --notes "${notes}"
+          else
+            retry gh release create dev-latest --repo "${GITHUB_REPOSITORY}" --prerelease --latest=false \
               --target "${COMMIT}" --title "Dev build ${short}" --notes "${notes}"
           fi
 
-          retry gh release upload dev-latest dev-artifacts/*.tar.gz dev-artifacts/*.zip dev-artifacts/*.sha256 --clobber
+          retry gh release upload dev-latest dev-artifacts/*.tar.gz dev-artifacts/*.zip dev-artifacts/*.sha256 --repo "${GITHUB_REPOSITORY}" --clobber
 
   publish-stable:
     name: Promote tagged release to latest
