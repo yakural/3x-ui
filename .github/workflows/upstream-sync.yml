@@ -48,12 +48,6 @@ jobs:
           fetch-depth: 0
           token: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
 
-      - name: Setup Go for fork contract checks
-        uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache: true
-
       - name: Resolve upstream ref and merge into sync branch
         id: merge
         run: |
@@ -62,22 +56,31 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
-          git fetch upstream --tags --prune main
 
           if [ "${TARGET_INPUT}" = "latest-release" ]; then
-            UPSTREAM_REF=$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq .tag_name)
+            UPSTREAM_REF=$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq .tag_name 2>/dev/null || true)
+            if [ -z "${UPSTREAM_REF}" ] || [ "${UPSTREAM_REF}" = "null" ]; then
+              EFFECTIVE_URL=$(curl -sSLI -o /dev/null -w '%{url_effective}' --retry 5 --retry-delay 3 --connect-timeout 15 --max-time 60 "https://github.com/${UPSTREAM_REPO}/releases/latest")
+              UPSTREAM_REF="${EFFECTIVE_URL##*/tag/}"
+            fi
+            FETCH_REF="refs/tags/${UPSTREAM_REF}"
           elif [ "${TARGET_INPUT}" = "main" ]; then
             UPSTREAM_REF="upstream/main"
+            FETCH_REF="refs/heads/main"
           else
             UPSTREAM_REF="${TARGET_INPUT}"
+            FETCH_REF="${TARGET_INPUT}"
           fi
 
-          if [ -z "${UPSTREAM_REF}" ] || [ "${UPSTREAM_REF}" = "null" ]; then
+          if [ -z "${UPSTREAM_REF}" ] || [ "${UPSTREAM_REF}" = "null" ] || [ "${UPSTREAM_REF}" = "latest" ]; then
             echo "Could not resolve upstream ref for ${TARGET_INPUT}" >&2
             exit 1
           fi
 
-          UPSTREAM_SHA=$(git rev-parse "${UPSTREAM_REF}^{commit}")
+          # Fetch only the target commit into FETCH_HEAD with --no-tags so upstream's
+          # rolling `dev-latest` and release tags never clobber this repo's own tags.
+          git fetch --no-tags upstream "${FETCH_REF}"
+          UPSTREAM_SHA=$(git rev-parse "FETCH_HEAD^{commit}")
           echo "Resolved ${UPSTREAM_REF} -> ${UPSTREAM_SHA}"
 
           if git merge-base --is-ancestor "${UPSTREAM_SHA}" origin/main; then
@@ -103,8 +106,8 @@ jobs:
 
             TITLE="[Upstream Sync] Merge conflict syncing ${UPSTREAM_REF}"
             EXISTING=$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "\"${TITLE}\" in:title" --json number --jq '.[0].number // empty')
-            BODY=$(printf "Automated merge of \`%s\` (\`%s\`) from \`%s\` hit conflicts in:\n\n\`\`\`\n%s\n\`\`\`\n\nResolve locally:\n\`\`\`bash\ngit fetch upstream --tags\ngit checkout -b %s origin/main\ngit merge %s\n\`\`\`" \
-              "${UPSTREAM_REF}" "${UPSTREAM_SHA::8}" "${UPSTREAM_REPO}" "${CONFLICTS}" "${SYNC_BRANCH}" "${UPSTREAM_REF}")
+            BODY=$(printf "Automated merge of \`%s\` (\`%s\`) from \`%s\` hit conflicts in:\n\n\`\`\`\n%s\n\`\`\`\n\nResolve locally:\n\`\`\`bash\ngit remote add upstream https://github.com/%s.git 2>/dev/null || true\ngit fetch --no-tags upstream %s\ngit checkout -b %s origin/main\ngit merge FETCH_HEAD\n\`\`\`" \
+              "${UPSTREAM_REF}" "${UPSTREAM_SHA::8}" "${UPSTREAM_REPO}" "${CONFLICTS}" "${UPSTREAM_REPO}" "${FETCH_REF}" "${SYNC_BRANCH}")
             if [ -n "${EXISTING}" ]; then
               gh issue comment "${EXISTING}" --repo "${GITHUB_REPOSITORY}" --body "${BODY}"
             else
@@ -117,6 +120,13 @@ jobs:
           echo "ref=${UPSTREAM_REF}" >> "${GITHUB_OUTPUT}"
           echo "sha=${UPSTREAM_SHA}" >> "${GITHUB_OUTPUT}"
           echo "branch=${SYNC_BRANCH}" >> "${GITHUB_OUTPUT}"
+
+      - name: Setup Go for fork contract checks
+        if: steps.merge.outputs.status == 'merged'
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
 
       - name: Verify fork ad-free & self-update invariants
         id: invariants
@@ -140,6 +150,7 @@ jobs:
           if ! go test -count=1 ./internal/web/service/panel/... ./internal/web/; then
             FAILURES="${FAILURES}\n- Go panel/router contract tests failed after merge."
           fi
+          rm -rf internal/web/dist
 
           if [ -n "${FAILURES}" ]; then
             printf "invariant_ok=false\n" >> "${GITHUB_OUTPUT}"
@@ -229,7 +240,8 @@ jobs:
           FIRST_LINE=$(printf '%s\n' "${REVIEW_TEXT}" | grep -v '^[[:space:]]*$' | head -n 1)
           if [[ "${FIRST_LINE}" == *"VERDICT: APPROVE"* ]] && [ "${AUTO_MERGE}" = "true" ]; then
             if ! gh pr merge "${PR_NUM}" --repo "${GITHUB_REPOSITORY}" --auto --merge; then
-              echo "Auto-merge is not enabled in repository settings; leaving PR open for CI/manual merge."
+              gh pr merge "${PR_NUM}" --repo "${GITHUB_REPOSITORY}" --merge || \
+                echo "Could not auto-merge or immediately merge PR #${PR_NUM}; leaving open for CI/manual merge."
             fi
           fi
 
