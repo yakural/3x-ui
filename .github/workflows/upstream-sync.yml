@@ -22,7 +22,6 @@ on:
 permissions:
   contents: write
   pull-requests: write
-  issues: write
 
 jobs:
   sync-and-review:
@@ -104,16 +103,35 @@ jobs:
             echo "status=conflict" >> "${GITHUB_OUTPUT}"
             echo "ref=${UPSTREAM_REF}" >> "${GITHUB_OUTPUT}"
 
-            TITLE="[Upstream Sync] Merge conflict syncing ${UPSTREAM_REF}"
-            EXISTING=$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "\"${TITLE}\" in:title" --json number --jq '.[0].number // empty')
-            BODY=$(printf "Automated merge of \`%s\` (\`%s\`) from \`%s\` hit conflicts in:\n\n\`\`\`\n%s\n\`\`\`\n\nResolve locally:\n\`\`\`bash\ngit remote add upstream https://github.com/%s.git 2>/dev/null || true\ngit fetch --no-tags upstream %s\ngit checkout -b %s origin/main\ngit merge FETCH_HEAD\n\`\`\`" \
-              "${UPSTREAM_REF}" "${UPSTREAM_SHA::8}" "${UPSTREAM_REPO}" "${CONFLICTS}" "${UPSTREAM_REPO}" "${FETCH_REF}" "${SYNC_BRANCH}")
-            if [ -n "${EXISTING}" ]; then
-              gh issue comment "${EXISTING}" --repo "${GITHUB_REPOSITORY}" --body "${BODY}"
+            echo "::warning::Upstream merge has conflicts; human resolution and review are required."
+            printf '## Upstream merge conflicts: `%s`\n\n```\n%s\n```\n\n' \
+              "${UPSTREAM_REF}" "${CONFLICTS}" >> "${GITHUB_STEP_SUMMARY}"
+            PR_URL=$(gh pr list --repo "${GITHUB_REPOSITORY}" --head "${GITHUB_REPOSITORY_OWNER}:${SYNC_BRANCH}" --base main --state open --json url --jq '.[0].url // empty')
+            if [ -n "${PR_URL}" ]; then
+              printf 'Existing sync PR: %s\n' "${PR_URL}" >> "${GITHUB_STEP_SUMMARY}"
             else
-              gh issue create --repo "${GITHUB_REPOSITORY}" --title "${TITLE}" --body "${BODY}"
+              if REMOTE_BRANCH=$(git ls-remote --exit-code --heads origin "refs/heads/${SYNC_BRANCH}"); then
+                REMOTE_SHA="${REMOTE_BRANCH%%[[:space:]]*}"
+                if [ "${REMOTE_SHA}" != "${UPSTREAM_SHA}" ]; then
+                  printf 'Branch `%s` already exists and was not overwritten. Inspect it before opening a PR.\n' \
+                    "${SYNC_BRANCH}" >> "${GITHUB_STEP_SUMMARY}"
+                  exit 0
+                fi
+              else
+                LS_REMOTE_STATUS=$?
+                if [ "${LS_REMOTE_STATUS}" -ne 2 ]; then
+                  exit "${LS_REMOTE_STATUS}"
+                fi
+                git push origin "${UPSTREAM_SHA}:refs/heads/${SYNC_BRANCH}"
+              fi
+              BODY=$(printf "Automated merge of \`%s\` (\`%s\`) from \`%s\` hit conflicts in:\n\n\`\`\`\n%s\n\`\`\`\n\nThis draft has not passed fork invariant checks or Copilot review. Resolve the conflicts, verify the fork invariants, and request a human review before merging:\n\n\`\`\`bash\ngit fetch origin main %s\ngit checkout -b %s origin/%s\ngit merge origin/main\n# Resolve conflicts, commit the merge, and push the branch.\ngit push origin %s\n\`\`\`" \
+                "${UPSTREAM_REF}" "${UPSTREAM_SHA::8}" "${UPSTREAM_REPO}" "${CONFLICTS}" "${SYNC_BRANCH}" "${SYNC_BRANCH}" "${SYNC_BRANCH}" "${SYNC_BRANCH}")
+              PR_URL=$(gh pr create --repo "${GITHUB_REPOSITORY}" --draft \
+                --base main --head "${GITHUB_REPOSITORY_OWNER}:${SYNC_BRANCH}" \
+                --title "chore(sync): merge upstream ${UPSTREAM_REF}" --body "${BODY}")
+              printf 'Draft sync PR: %s\n' "${PR_URL}" >> "${GITHUB_STEP_SUMMARY}"
             fi
-            exit 1
+            exit 0
           fi
 
           echo "status=merged" >> "${GITHUB_OUTPUT}"
